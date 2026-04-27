@@ -1,0 +1,41 @@
+# ── Data ──────────────────────────────────────────────────────────────────────
+# large original source file
+data/preparation/trips.csv
+
+# only trips_2022-08.csv is tracked — all others exceed GitHub's 100 MB limit
+data/monthly_chunks/trips_2022-09.csv
+data/monthly_chunks/trips_2022-10.csv
+data/monthly_chunks/trips_2022-11.csv
+data/monthly_chunks/trips_2022-12.csv
+data/monthly_chunks/trips_2023-*.csv
+
+# ── Airflow runtime ───────────────────────────────────────────────────────────
+airflow-logs/
+airflow-plugins/
+
+# ── Python ────────────────────────────────────────────────────────────────────
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.venv/
+venv/
+*.egg-info/
+dist/
+build/
+
+# ── Jupyter ───────────────────────────────────────────────────────────────────
+.ipynb_checkpoints/
+
+# ── OS ────────────────────────────────────────────────────────────────────────
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ── IDE ───────────────────────────────────────────────────────────────────────
+.idea/
+*.suo
+*.user
+
+# ── Claude Code ───────────────────────────────────────────────────────────────
+.claude/

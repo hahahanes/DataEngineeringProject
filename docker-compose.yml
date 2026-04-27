@@ -1,0 +1,256 @@
+name: data_engineering_project
+
+services:
+  postgres:
+    image: postgres:16
+    container_name: de_postgres
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./sql:/docker-entrypoint-initdb.d
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    networks:
+      - de_network
+
+  minio:
+    image: minio/minio:latest
+    container_name: de_minio
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+    command: server /data --console-address ":9001"
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - minio_data:/data
+    networks:
+      - de_network
+
+  ingestion:
+    image: de_ingestion:latest
+    build: ./services/ingestion
+    profiles:
+      - manual
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      MINIO_ENDPOINT: http://minio:9000
+      MINIO_ACCESS_KEY: ${MINIO_ROOT_USER}
+      MINIO_SECRET_KEY: ${MINIO_ROOT_PASSWORD}
+      INGESTION_BUCKET: ${INGESTION_BUCKET}
+      INGESTION_OBJECT_PREFIX: ${INGESTION_OBJECT_PREFIX}
+      INGESTION_SOURCE_FILE: ${INGESTION_SOURCE_FILE}
+      INGESTION_TIMESTAMP_COLUMN: ${INGESTION_TIMESTAMP_COLUMN}
+      INGESTION_CHUNK_SIZE: ${INGESTION_CHUNK_SIZE}
+    volumes:
+      - ./data:/data
+    networks:
+      - de_network
+
+  spark:
+    image: de_spark:latest
+    build: ./services/Spark
+    profiles:
+      - manual
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+      SPARK_APP_NAME: ${SPARK_APP_NAME}
+      SPARK_S3_BUCKET: ${SPARK_S3_BUCKET}
+      SPARK_TIMESTAMP_COLUMN: ${SPARK_TIMESTAMP_COLUMN}
+      JDBC_URL: ${JDBC_URL}
+      JDBC_USER: ${JDBC_USER}
+      JDBC_PASSWORD: ${JDBC_PASSWORD}
+      JDBC_TABLE: ${JDBC_TABLE}
+    networks:
+      - de_network
+
+  streamlit:
+    image: de_streamlit:latest
+    build: ./services/streamlit
+    container_name: de_streamlit
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    ports:
+      - "8501:8501"
+    networks:
+      - de_network
+
+  airflow-db:
+    image: postgres:16
+    container_name: airflow_db
+    environment:
+      POSTGRES_USER: ${AIRFLOW_DB_USER}
+      POSTGRES_PASSWORD: ${AIRFLOW_DB_PASSWORD}
+      POSTGRES_DB: ${AIRFLOW_DB_NAME}
+      AIRFLOW__CORE__AUTH_MANAGER: airflow.api_fastapi.auth.managers.simple.simple_auth_manager.SimpleAuthManager
+      AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_USERS: admin:admin
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${AIRFLOW_DB_USER}:${AIRFLOW_DB_PASSWORD}@airflow-db:5432/${AIRFLOW_DB_NAME}
+    volumes:
+      - airflow_db_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${AIRFLOW_DB_USER} -d ${AIRFLOW_DB_NAME}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    networks:
+      - de_network
+
+  airflow-init:
+    build:
+      context: ./airflow
+    image: ${AIRFLOW_IMAGE_NAME}
+    container_name: airflow_init
+    depends_on:
+      airflow-db:
+        condition: service_healthy
+    environment:
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__CORE__AUTH_MANAGER: airflow.api_fastapi.auth.managers.simple.simple_auth_manager.SimpleAuthManager
+      AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_USERS: admin:admin
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${AIRFLOW_DB_USER}:${AIRFLOW_DB_PASSWORD}@airflow-db:5432/${AIRFLOW_DB_NAME}
+      AIRFLOW__CORE__INTERNAL_API_SECRET_KEY: ${AIRFLOW_INTERNAL_API_SECRET_KEY}
+      AIRFLOW__API_AUTH__JWT_SECRET: ${AIRFLOW_JWT_SECRET}
+      AIRFLOW__WORKERS__BASE_URL: "http://airflow-webserver:8080"
+    user: "${AIRFLOW_UID}:0"
+    volumes:
+      - airflow_home:/opt/airflow
+      - ./airflow/dags:/opt/airflow/dags
+      - ./airflow-logs:/opt/airflow/logs
+      - ./airflow-plugins:/opt/airflow/plugins
+      - ./airflow/init_airflow.sh:/init_airflow.sh
+    command: bash /init_airflow.sh
+    networks:
+      - de_network
+
+  airflow-webserver:
+    build:
+      context: ./airflow
+    image: ${AIRFLOW_IMAGE_NAME}
+    container_name: airflow_webserver
+    depends_on:
+      airflow-db:
+        condition: service_healthy
+      airflow-init:
+        condition: service_completed_successfully
+    environment:
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__CORE__AUTH_MANAGER: airflow.api_fastapi.auth.managers.simple.simple_auth_manager.SimpleAuthManager
+      AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_USERS: admin:admin
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${AIRFLOW_DB_USER}:${AIRFLOW_DB_PASSWORD}@airflow-db:5432/${AIRFLOW_DB_NAME}
+      AIRFLOW__CORE__INTERNAL_API_SECRET_KEY: ${AIRFLOW_INTERNAL_API_SECRET_KEY}
+      AIRFLOW__API_AUTH__JWT_SECRET: ${AIRFLOW_JWT_SECRET}
+      AIRFLOW__WORKERS__BASE_URL: "http://airflow-webserver:8080"
+    user: "${AIRFLOW_UID}:0"
+    volumes:
+      - airflow_home:/opt/airflow
+      - ./airflow/dags:/opt/airflow/dags
+      - ./airflow-logs:/opt/airflow/logs
+      - ./airflow-plugins:/opt/airflow/plugins
+      - ./:/opt/project
+    ports:
+      - "8080:8080"
+    command: api-server
+    networks:
+      - de_network
+
+  airflow-scheduler:
+    build:
+      context: ./airflow
+    image: ${AIRFLOW_IMAGE_NAME}
+    container_name: airflow_scheduler
+    depends_on:
+      airflow-db:
+        condition: service_healthy
+      airflow-init:
+        condition: service_completed_successfully
+    environment:
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${AIRFLOW_DB_USER}:${AIRFLOW_DB_PASSWORD}@airflow-db:5432/${AIRFLOW_DB_NAME}
+      AIRFLOW__CORE__AUTH_MANAGER: airflow.api_fastapi.auth.managers.simple.simple_auth_manager.SimpleAuthManager
+      AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_USERS: admin:admin
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      HOST_DATA_PATH: "${PWD}/data"
+      AIRFLOW__CORE__INTERNAL_API_SECRET_KEY: ${AIRFLOW_INTERNAL_API_SECRET_KEY}
+      AIRFLOW__API_AUTH__JWT_SECRET: ${AIRFLOW_JWT_SECRET}
+      AIRFLOW__WORKERS__BASE_URL: "http://airflow-webserver:8080"
+      AIRFLOW__CORE__EXECUTION_API_SERVER_URL: "http://airflow-webserver:8080/execution/"
+    user: "${AIRFLOW_UID}:0"
+    volumes:
+      - airflow_home:/opt/airflow
+      - ./airflow/dags:/opt/airflow/dags
+      - ./airflow-logs:/opt/airflow/logs
+      - ./airflow-plugins:/opt/airflow/plugins
+      - ./:/opt/project
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ./data:/data
+    command: scheduler
+    networks:
+      - de_network
+
+  airflow-dag-processor:
+    build:
+      context: ./airflow
+    image: ${AIRFLOW_IMAGE_NAME}
+    container_name: airflow_dag_processor
+    depends_on:
+      airflow-db:
+        condition: service_healthy
+      airflow-init:
+        condition: service_completed_successfully
+    environment:
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${AIRFLOW_DB_USER}:${AIRFLOW_DB_PASSWORD}@airflow-db:5432/${AIRFLOW_DB_NAME}
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      AIRFLOW__CORE__AUTH_MANAGER: airflow.api_fastapi.auth.managers.simple.simple_auth_manager.SimpleAuthManager
+      AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_USERS: admin:admin
+      AIRFLOW__CORE__INTERNAL_API_SECRET_KEY: ${AIRFLOW_INTERNAL_API_SECRET_KEY}
+      AIRFLOW__API_AUTH__JWT_SECRET: ${AIRFLOW_JWT_SECRET}
+      AIRFLOW__WORKERS__BASE_URL: "http://airflow-webserver:8080"
+    user: "${AIRFLOW_UID}:0"
+    volumes:
+      - airflow_home:/opt/airflow
+      - ./airflow/dags:/opt/airflow/dags
+      - ./airflow-logs:/opt/airflow/logs
+      - ./airflow-plugins:/opt/airflow/plugins
+      - ./:/opt/project
+    command: dag-processor
+    networks:
+      - de_network
+
+
+
+
+volumes:
+  postgres_data:
+  minio_data:
+  airflow_db_data:
+  airflow_home:
+
+networks:
+  de_network:
+    external: true
+    name: de_network
